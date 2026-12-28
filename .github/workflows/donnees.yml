@@ -1,1 +1,72 @@
 
+# Ras Bitume : fabrique la base des dos d'âne et des radars de France
+# Source : OpenStreetMap (licence ODbL), fichier France de Geofabrik
+name: Base dos d'ane
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 4 * *'
+  push:
+    paths: ['.github/workflows/donnees.yml']
+permissions:
+  contents: write
+concurrency: donnees
+jobs:
+  base:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Telecharger la France
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq osmium-tool
+          G=https://download.geofabrik.de/europe
+          curl -fL --retry 3 -o /tmp/france.osm.pbf $G/france-latest.osm.pbf || curl -fL --retry 3 -o /tmp/france.osm.pbf $G/france/france-latest.osm.pbf
+      - name: Garder dos d'ane et radars
+        run: |
+          osmium tags-filter /tmp/france.osm.pbf nw/traffic_calming=bump,hump,table,cushion n/highway=speed_camera -O -o /tmp/f.osm.pbf
+          osmium export /tmp/f.osm.pbf -f geojsonseq -O -o /tmp/f.seq
+          python3 - <<'PY'
+          import json, math, os, shutil, time
+          BOSSES = {'bump', 'hump', 'table', 'cushion'}
+          cases = {}
+          for ligne in open('/tmp/f.seq', encoding='utf8'):
+              ligne = ligne.strip('\x1e\n ')
+              if not ligne: continue
+              f = json.loads(ligne); g = f['geometry']; t = f['properties']; c = g['coordinates']
+              if g['type'] == 'Point': p = c
+              elif g['type'] == 'LineString': p = c[len(c) // 2]
+              elif g['type'] in ('Polygon', 'MultiPolygon'):
+                  a = c[0] if g['type'] == 'Polygon' else c[0][0]
+                  p = [sum(x[0] for x in a) / len(a), sum(x[1] for x in a) / len(a)]
+              else: continue
+              k = 1 if t.get('highway') == 'speed_camera' else 0 if t.get('traffic_calming') in BOSSES else None
+              if k is None: continue
+              cle = f'{math.floor(p[1])}_{math.floor(p[0])}'
+              cases.setdefault(cle, (set(), set()))[k].add((round(p[1] * 1e6), round(p[0] * 1e6)))
+          def encode(pts):
+              s = []; a = b = 0
+              for y, x in sorted(pts):
+                  for v in (y - a, x - b):
+                      v = ~(v << 1) if v < 0 else v << 1
+                      while v >= 32: s.append(chr((32 | v & 31) + 63)); v >>= 5
+                      s.append(chr(v + 63))
+                  a, b = y, x
+              return ''.join(s)
+          nb = [sum(len(v[k]) for v in cases.values()) for k in (0, 1)]
+          if nb[0] < int(os.environ.get('MINI', 5000)): raise SystemExit(f'Trop peu de donnees : {nb}')
+          shutil.rmtree('donnees', ignore_errors=True); os.mkdir('donnees')
+          for cle, v in cases.items():
+              open(f'donnees/{cle}.txt', 'w').write(encode(v[0]) + '\n' + encode(v[1]) + '\n')
+          json.dump({'date': time.strftime('%Y-%m-%d'), 'bosses': nb[0], 'radars': nb[1], 'cases': sorted(cases)}, open('donnees/index.json', 'w'))
+          print("Dos d'ane :", nb[0], '- radars :', nb[1])
+          PY
+      - name: Enregistrer
+        run: |
+          git config user.name "Ras Bitume"
+          git config user.email "actions@users.noreply.github.com"
+          git add donnees
+          git commit -m "Base mise a jour" || exit 0
+          git pull --rebase
+          git push
